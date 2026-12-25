@@ -32,10 +32,10 @@ def code_lines(repo):
     try:
         status, weeks = get(f"{API}/repos/{repo['full_name']}/stats/code_frequency")
     except urllib.error.HTTPError as e:
-        return "error", e.code
+        return "error", []
     if status == 202:
-        return "pending", 0
-    return "ok", sum(w[1] + w[2] for w in weeks or [])
+        return "pending", []
+    return "ok", weeks or []
 
 
 def collect():
@@ -43,16 +43,19 @@ def collect():
     for org in ORGS:
         repos += list_repos(f"orgs/{org}/repos?type=all")
     repos = [r for r in repos if not r["fork"] and not r["name"].startswith("MitsukiL2")]
-    langs, lines, errors, todo = {}, 0, 0, repos
+    langs, months, lines, errors, todo = {}, {}, 0, 0, repos
     with ThreadPoolExecutor(6) as pool:
         for _, found in pool.map(lambda r: get(r["languages_url"]), repos):
             for k, v in found.items():
                 langs[k] = langs.get(k, 0) + v
         for _ in range(8):
             retry = []
-            for r, (state, n) in zip(todo, pool.map(code_lines, todo)):
+            for r, (state, weeks) in zip(todo, pool.map(code_lines, todo)):
                 if state == "ok":
-                    lines += n
+                    for ts, add, rem in weeks:
+                        lines += add + rem
+                        m = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m")
+                        months[m] = months.get(m, 0) + add - rem
                 elif state == "pending":
                     retry.append(r)
                 else:
@@ -64,7 +67,41 @@ def collect():
     print(f"repos={len(repos)} pending={len(todo)} errors={errors}", file=sys.stderr)
     if todo:
         sys.exit("stats GitHub incomplètes, relancer")
-    return lines, langs
+    return lines, langs, months
+
+
+def last_12(months, today):
+    y, m, out = today.year, today.month, []
+    for _ in range(12):
+        out.append((f"{y}-{m:02d}", months.get(f"{y}-{m:02d}", 0)))
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    return out[::-1]
+
+
+def calendar(months, today, W, y0):
+    MONTHS = "Janv Févr Mars Avr Mai Juin Juil Août Sept Oct Nov Déc".split()
+    cells = last_12(months, today)
+    peak = max(v for _, v in cells) or 1
+    gap, x0 = 8, 36
+    cw = (W - 2 * x0 - gap * 11) / 12
+    out = [f'<line x1="{x0}" y1="{y0}" x2="{W - x0}" y2="{y0}" stroke="#ffffff" stroke-opacity=".1"/>',
+           f'<text x="{x0}" y="{y0 + 32}" class="lbl">ACTIVITÉ · 12 DERNIERS MOIS</text>',
+           f'<text x="{W - x0}" y="{y0 + 32}" class="muted" font-size="11" text-anchor="end">lignes modifiées par mois</text>']
+    for i, (key, v) in enumerate(cells):
+        x, r, y, h = x0 + i * (cw + gap), v / peak, y0 + 46, 44
+        top = v == peak and v > 0
+        lvl = max(4, h * r) if v else 0
+        out.append(f'<g class="pop" style="animation-delay:{.3 + i * .05:.2f}s">'
+                   f'<clipPath id="c{i}"><rect x="{x:.1f}" y="{y}" width="{cw:.1f}" height="{h}" rx="12"/></clipPath>'
+                   + (f'<rect x="{x - 3:.1f}" y="{y - 3}" width="{cw + 6:.1f}" height="{h + 6}" rx="15" fill="#fff" fill-opacity=".18" filter="url(#glow)"/>' if top else "")
+                   + f'<rect x="{x:.1f}" y="{y}" width="{cw:.1f}" height="{h}" rx="12" fill="#0a0a0a" fill-opacity=".75"/>'
+                   f'<g clip-path="url(#c{i})">'
+                   f'<rect class="lvl" style="animation-delay:{.4 + i * .05:.2f}s" x="{x:.1f}" y="{y + h - lvl:.1f}" width="{cw:.1f}" height="{lvl:.1f}" fill="url(#silver)" fill-opacity="{.25 + .55 * r:.2f}"/>'
+                   f'<rect x="{x:.1f}" y="{y}" width="{cw:.1f}" height="{h / 2}" fill="url(#gloss)"/></g>'
+                   f'<rect x="{x + .5:.1f}" y="{y + .5}" width="{cw - 1:.1f}" height="{h - 1}" rx="11.5" fill="none" stroke="url(#rim)" stroke-opacity="{.9 if top else .45}"/>'
+                   + (f'<text x="{x + cw / 2:.1f}" y="{y + 27}" class="cell">{human(v)}</text>' if v else f'<text x="{x + cw / 2:.1f}" y="{y + 27}" class="cell" fill-opacity=".3">–</text>')
+                   + f'<text x="{x + cw / 2:.1f}" y="{y + h + 20}" class="mon"{" style=\"fill:#fff;font-weight:600\"" if top else ""}>{MONTHS[int(key[5:]) - 1]}</text></g>')
+    return "".join(out)
 
 
 def human(n):
@@ -85,8 +122,8 @@ def background(W, H):
     return "".join(out)
 
 
-def render(lines, langs, today):
-    W, H = 900, 300
+def render(lines, langs, months, today):
+    W, H = 900, 432
     total = sum(langs.values()) or 1
     top = sorted(langs.items(), key=lambda kv: -kv[1])[:6]
     rows = [(k, v / total * 100, COLORS.get(k, "#8b949e")) for k, v in top]
@@ -169,13 +206,16 @@ def render(lines, langs, today):
 <line x1="360" y1="36" x2="360" y2="264" stroke="#ffffff" stroke-opacity=".1"/>
 <text x="390" y="52" class="lbl">LANGAGES</text>
 {"".join(bars)}
+{calendar(months, today, W, 300)}
 </svg>
 '''
 
 
 def self_check():
-    svg = render(1172954, {"Lua": 55, "Vue": 17, "A&B": 1}, datetime.date(2026, 1, 15))
+    svg = render(1172954, {"Lua": 55, "Vue": 17, "A&B": 1}, {"2026-01": 5000, "2025-03": 99}, datetime.date(2026, 1, 15))
     assert "1,17M" in svg and "A&amp;B" in svg and "Autres" not in svg
+    cells = last_12({"2026-01": 1}, datetime.date(2026, 1, 15))
+    assert len(cells) == 12 and cells[0][0] == "2025-02" and cells[-1] == ("2026-01", 1)
     import xml.dom.minidom
     xml.dom.minidom.parseString(svg)
 
